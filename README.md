@@ -1,3 +1,5 @@
+> **WPM-2 development branch:** [register corrections, scope and validation](#wpm-2--wpl-18-cool-development-support). The upstream release badges below do not describe this branch.
+
 <p align=center>
     <img src="https://www.stiebel-eltron.de/content/dam/ste/logo-stiebel-eltron.svg"/>
 </p>
@@ -68,73 +70,118 @@ WPM API polls retry an illegal-address input or holding read at most once from a
 
 ``python-stiebel-eltron`` is licensed under MIT, for more details check LICENSE.
 
-
 ## WPM-2 / WPL 18 cool development support
 
-This branch adds controller model 165, observed with WPM-2 firmware 28,
-IWS-2-EEV firmware 9 and ISG 12.2.3. Evidence is from one WPL 18 cool;
-other WPM-2 installations still need independent validation.
+**Reviewer summary: model 165 needs a dedicated register profile, not just an
+extra enum value.** This library adds `ControllerModel.WPM_2 = 165`,
+`Wpm2StiebelEltronAPI` and model routing in `scripts/query.py`. It supplies
+register access and decoding; HA entities, translations and buttons belong
+to the separate integration repository.
 
-The controller uses the first heat-pump energy block (3522–3537), heating/DHW
-runtime 3539/3542 and booster runtime 3545–3547. HC1 temperature is read at
-515, HP return at 541, hot gas at 543, low/high pressure at 544/546. Status
-2502 has compressor bit 0, buffer-pump bit 6 and booster bits 12/13; CAN
-status 2504 is signed. SG physical inputs are 5002/5003. All addresses are
-zero-based PDU addresses. The unsupported generic reset is not offered.
+### Register-reading changes to review
 
-This base change does not install firmware, enable Modbus, probe custom
-9000-series registers, or synchronize clocks. Missing factory values remain
-unavailable. The local installation's custom map and clock feature are a
-separate experimental extension, not evidence that factory firmware serves
-those addresses. Existing entity history is not deleted.
+All addresses below are **zero-based Modbus INPUT/PDU addresses**, not
+one-based manual labels. These are model-specific overrides, not corrections
+to the maps used by other supported controllers. Upstream previously rejected
+model 165; the generic column shows what merely allowing that model through
+the generic WPM client would select.
 
-This branch contains the modified `pystiebeleltron` library itself, including
-model 165 support. It replaces the unmodified PyPI 0.11.0 package; it does not
-require that package alongside it.
+| Reading | Generic WPM mapping | WPM-2 / model 165 mapping |
+|---|---|---|
+| HC1 actual temperature | 507, x0.1 °C | **515, x0.1 °C** |
+| Heat-pump return temperature | 515, x0.1 °C | **541, x0.1 °C**; 515 is HC1 on this controller |
+| Hot-gas temperature | 538, x0.1 °C | **543, x0.1 °C** |
+| High pressure | 539, x0.1 bar | **546, x0.01 bar** |
+| Low pressure | 540, x0.1 bar | **544, x0.01 bar** |
+| CAN bus status | 2504, unsigned | **2504, signed**; 0xFFFF becomes -1, not 65535 |
+| Produced heat, heating: day / total | 3500 / 3501–3502 | **3522 / 3523–3524** |
+| Produced heat, DHW: day / total | 3503 / 3504–3505 | **3525 / 3526–3527** |
+| Booster heat, heating / DHW totals | 3506–3507 / 3508–3509 | **3528–3529 / 3530–3531** |
+| Consumed electricity, heating: day / total | 3510 / 3511–3512 | **3532 / 3533–3534** |
+| Consumed electricity, DHW: day / total | 3513 / 3514–3515 | **3535 / 3536–3537** |
+| Compressor runtime: heating / DHW / cooling | 3516 / 3517 / 3518 | **3539 / 3542 / 3544** |
+| Booster runtime: stage 1 / stage 2 / combined | 3519 / 3520 / 3521 | **3545 / 3546 / 3547** |
 
-For Home Assistant, the matching
-[Stiebel ISG integration branch](https://github.com/fredmoro/stiebel_eltron_isg_component/tree/codex/wpm2-165)
-requires this modified library. The warning about using the unmodified PyPI
-0.11.0 library applies to installing that HA integration, not to installing
-this library branch. Use the integration's bundled beta package, which includes
-the matching library. A future upstream library release will allow the
-integration to depend on a published package instead.
+Energy totals retain the existing `first word + 1000 * second word` kWh
+decoding. Daily energy is in whole kWh; runtime is in hours. The change binds
+the common API fields to the existing **heat-pump 1 block** and preserves the
+existing day/total handling. The unavailable marker 0x8000 still decodes to
+`None`, never a fabricated zero.
 
-Public evidence consists of register addresses, representative scalar values
-and synthetic tests. No vendor firmware, object databases, credentials,
-full diagnostics, or private network configuration are included.
+### Polling scope and compatibility
 
+The WPM-2 client keeps the six required WPM component groups and adds optional
+physical SG inputs at 5002/5003. It replaces the generic optional WPMsystem,
+heating-circuit 4/5 and ventilation polling list with the WPM-2 list. This does
+not remove inherited fields or narrow every required component's read range.
+Other controller API classes retain their existing mappings and polling lists.
+
+`retry_register_start=True` reuses the already-existing illegal-address retry
+behavior. **This branch does not introduce a new Modbus transport/retry fix.**
+It also does not enable Modbus on the ISG, install firmware or add an NTP client.
+
+### Using this library with Home Assistant
+
+This branch is the modified `pystiebeleltron` package itself and replaces the
+unmodified PyPI 0.11.0 package; those are not two packages to install together.
+The [matching HA integration](https://github.com/fredmoro/stiebel_eltron_isg_component/tree/codex/wpm2-local-clock) selects this API for model 165.
+Installing only that HA source with the unmodified PyPI package is insufficient.
+The integration's bundled beta includes the matching library. A future upstream
+library release can replace that development dependency after maintainer review.
+
+The library exposes raw status word 2502; the HA integration assigns its WPM-2
+bit meanings and blocks the unsupported generic reset action. Those UI/action
+policies are not enforced by this library's low-level API.
+
+### Evidence and limits
+
+Development observations came from one WPL 18 cool with WPM-2 firmware 28,
+IWS-2-EEV firmware 9 and ISG 12.2.3. That installation also used a locally
+modified ISG image. The base profile uses standard-map addresses and needs
+no 9000-series extension, but this is **not independent validation on pristine
+factory firmware or every WPM-2 model**. Unsupported readings remain unavailable.
+The upstream-based branches have not been deployed to that live device.
+No vendor firmware, object database, credentials or private diagnostics are
+distributed in these repositories.
+
+### Validation
+
+The base branch's full library suite passed 227 tests; the experimental branch
+passed 229. `test/test_wpm2.py` covers model detection, mapped readings, pressure
+scaling, signed CAN status, total-energy composition, unavailable values,
+generic-profile isolation and absence of 9000-series polling by default.
+These are synthetic Modbus tests, not additional hardware installations.
 
 ### Experimental local register and clock extension
 
-The `codex/wpm2-local-clock` branch additionally preserves the local firmware
-extension. It is not part of the factory-support proposal. Enable **custom
-WPM-2 registers** in the integration's connection/reconfigure form only after
-installing the matching map. The library defaults `local_registers=False`;
-factory installations never probe these nonstandard addresses.
+This branch also exposes a **nonstandard, separately installed firmware map**.
+`Wpm2StiebelEltronAPI(unit, local_registers=True)` opts its polling groups in;
+the default is `False`. The component objects still exist when polling is off.
 
-Input 9000–9021 exposes humidity, internal temperatures, defrost runtime,
-daily Wh remainders, raw status words, firmware versions and calendar fields.
-The last register must read 165 before local sensor values are shown.
-Holding 9000–9004 maps day/month/year/hour/minute; holding 9005 is a read-only
-model signature. Identical numeric input/holding addresses are different
-Modbus spaces. The clock button is unavailable without holding signature 165,
-a ready CAN bus and a successful poll. It uses **Home Assistant's configured
-timezone**, validates the target year, writes a safe calendar sequence, then
-verifies input readback. The sequence is not atomic. No periodic clock writes
-are enabled by this branch.
+| Space / addresses | Library fields and decoding |
+|---|---|
+| Input 9000 | FEK humidity, x0.1 % |
+| Input 9001–9005 | Frost, HP outdoor, evaporator, recuperator and injection temperatures, signed x0.1 °C |
+| Input 9006 | Defrost runtime, unsigned hours |
+| Input 9007–9010 | Heating/DHW produced and consumed daily Wh remainders, unsigned; separate from whole-kWh counters |
+| Input 9011–9013 | Raw EVU, pump and HP-switch words; no asserted boolean meaning |
+| Input 9014–9015 | Raw WPM/IWS firmware versions |
+| Input 9016–9020 | Day, month, two-digit year, hour, minute |
+| Input 9021 | Read-only map signature, expected 165 |
+| Holding 9000–9004 | Writable day, month, two-digit year, hour, minute |
+| Holding 9005 | Read-only map signature, expected 165 |
 
-Clock synchronization was manually confirmed on the original local build by
-the device owner. This forward port to current upstream and arbitrary HA
-timezones has not been installed on the live device. Clock/extra-register
-support remains experimental and requires separate maintainer discussion.
-New translation keys exist in every supported file; new labels currently use
-English fallback text and need native-language review.
+Input and holding registers are separate address spaces. Raw words and
+counters use unsigned decoding (e.g. runtime 40000 remains 40000); temperatures
+still accept negatives. 0x8000 remains reserved as unavailable. Clock fields
+have per-field write bounds. `clock_datetime()` validates a calendar and returns
+naive local time; `clock_write_plan()` plans separate date/time writes, setting
+day 1 before changing month/year. Neither helper chooses a timezone, executes
+writes or starts a scheduler.
 
-Validation: the portable library suite and integration Ruff/mypy checks run
-locally. Full Home Assistant tests require Linux (`fcntl` is unavailable on
-Windows). The development workflow checks out the matching library branch and
-runs the full HA tests on Ubuntu. An unpublished library dependency prevents
-this from being a regular release until the library/core release process is
-complete. Existing production files and the running HA are not changed by
-preparing these Git branches.
+**The caller must validate the map signature and bus readiness before writing.**
+The library's field-level `write()` does not enforce those guards, execute
+readback verification or make the sequence atomic. The matching HA branch
+implements those policies, timezone selection, the clock sensor and sync button.
+The extra tests cover opt-in polling, unsigned counters, negative temperature,
+write bounds, read-only signature and invalid/month-transition calendars.
